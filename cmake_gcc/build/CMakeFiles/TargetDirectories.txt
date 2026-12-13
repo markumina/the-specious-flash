@@ -1,0 +1,4 @@
+/home/markumina/Documents/the-specious-flash/cmake_gcc/build/CMakeFiles/slc.dir
+/home/markumina/Documents/the-specious-flash/cmake_gcc/build/CMakeFiles/the-specious-flash.dir
+/home/markumina/Documents/the-specious-flash/cmake_gcc/build/CMakeFiles/edit_cache.dir
+/home/markumina/Documents/the-specious-flash/cmake_gcc/build/CMakeFiles/rebuild_cache.dir
