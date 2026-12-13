@@ -14,6 +14,8 @@
  * sections of the MSLA applicable to Source Code.
  *
  ******************************************************************************/
+#include <stdbool.h>
+
 #include "simple_button_baremetal.h"
 
 /***************************************************************************//**
@@ -30,4 +32,12 @@ void app_init(void)
 void app_process_action(void)
 {
   simple_button_process_action();
+}
+
+/***************************************************************************//**
+ * Keep the super loop in EM0 so it can service the flash deadlines.
+ ******************************************************************************/
+bool app_is_ok_to_sleep(void)
+{
+  return false;
 }

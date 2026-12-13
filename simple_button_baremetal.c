@@ -15,8 +15,13 @@
  *
  ******************************************************************************/
 
-#include "sl_simple_led_instances.h"
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "em_core.h"
 #include "sl_simple_button_instances.h"
+#include "sl_simple_led_instances.h"
+#include "sl_sleeptimer.h"
 #include "simple_button_baremetal.h"
 
 /*******************************************************************************
@@ -31,9 +36,116 @@
 #define LED_INSTANCE_0      sl_led_led0
 #endif
 
+#define PRESSES_PER_BLOCK        32U
+#define TOTAL_PRESSES             64U
+#define BLOCK_1_DELAY_MS           1U
+#define PROBE_DELAY_MS            10U
+#define BLOCK_2_DELAY_MS         100U
+#define PULSE_WIDTH_MS            20U
+#define RELEASE_STABLE_MS         15U
+
+typedef enum {
+  WAITING_FOR_RELEASE,
+  WAITING_FOR_PRESS,
+  WAITING_TO_FLASH,
+  FLASH_ON,
+  EXPERIMENT_COMPLETE
+} experiment_state_t;
+
+static volatile bool press_armed;
+static volatile bool press_pending;
+static volatile uint32_t press_tick;
+
+static experiment_state_t experiment_state;
+static uint8_t accepted_presses;
+static uint32_t accepted_press_tick;
+static uint32_t flash_delay_ticks;
+static uint32_t pulse_started_tick;
+static uint32_t release_started_tick;
+static uint32_t pulse_width_ticks;
+static uint32_t release_stable_ticks;
+static bool release_timer_running;
+
 /*******************************************************************************
- ***************************  LOCAL VARIABLES   ********************************
+ **************************  LOCAL FUNCTIONS   *********************************
  ******************************************************************************/
+
+static bool interval_elapsed(uint32_t now, uint32_t start, uint32_t interval)
+{
+  return (uint32_t)(now - start) >= interval;
+}
+
+static uint32_t delay_for_press(uint8_t press_number)
+{
+  uint8_t position = (uint8_t)(((press_number - 1U) % PRESSES_PER_BLOCK) + 1U);
+  uint16_t delay_ms;
+
+  if ((position == 21U) || (position == 26U) || (position == 32U)) {
+    delay_ms = PROBE_DELAY_MS;
+  } else if (press_number <= PRESSES_PER_BLOCK) {
+    delay_ms = BLOCK_1_DELAY_MS;
+  } else {
+    delay_ms = BLOCK_2_DELAY_MS;
+  }
+
+  return sl_sleeptimer_ms_to_tick(delay_ms);
+}
+
+static bool take_pending_press(uint32_t *timestamp)
+{
+  bool available;
+  CORE_DECLARE_IRQ_STATE;
+
+  CORE_ENTER_CRITICAL();
+  available = press_pending;
+  if (available) {
+    *timestamp = press_tick;
+    press_pending = false;
+  }
+  CORE_EXIT_CRITICAL();
+
+  return available;
+}
+
+static bool arm_button_if_released(void)
+{
+  bool armed = false;
+  CORE_DECLARE_IRQ_STATE;
+
+  CORE_ENTER_CRITICAL();
+  if (sl_button_get_state(&BUTTON_INSTANCE_0) == SL_SIMPLE_BUTTON_RELEASED) {
+    press_armed = true;
+    armed = true;
+  }
+  CORE_EXIT_CRITICAL();
+
+  return armed;
+}
+
+static void qualify_button_release(void)
+{
+  uint32_t now;
+
+  if (sl_button_get_state(&BUTTON_INSTANCE_0) != SL_SIMPLE_BUTTON_RELEASED) {
+    release_timer_running = false;
+    return;
+  }
+
+  now = sl_sleeptimer_get_tick_count();
+  if (!release_timer_running) {
+    release_started_tick = now;
+    release_timer_running = true;
+    return;
+  }
+
+  if (interval_elapsed(now, release_started_tick, release_stable_ticks)) {
+    if (arm_button_if_released()) {
+      experiment_state = WAITING_FOR_PRESS;
+    } else {
+      release_timer_running = false;
+    }
+  }
+}
 
 /*******************************************************************************
  **************************   GLOBAL FUNCTIONS   *******************************
@@ -44,7 +156,14 @@
  ******************************************************************************/
 void simple_button_init(void)
 {
-  return;
+  press_armed = false;
+  press_pending = false;
+  accepted_presses = 0U;
+  pulse_width_ticks = sl_sleeptimer_ms_to_tick(PULSE_WIDTH_MS);
+  release_stable_ticks = sl_sleeptimer_ms_to_tick(RELEASE_STABLE_MS);
+  release_timer_running = false;
+  experiment_state = WAITING_FOR_RELEASE;
+  sl_led_turn_off(&LED_INSTANCE_0);
 }
 
 /***************************************************************************//**
@@ -52,7 +171,51 @@ void simple_button_init(void)
  ******************************************************************************/
 void simple_button_process_action(void)
 {
-  return;
+  uint32_t now;
+
+  switch (experiment_state) {
+    case WAITING_FOR_RELEASE:
+      qualify_button_release();
+      break;
+
+    case WAITING_FOR_PRESS:
+      if (take_pending_press(&accepted_press_tick)) {
+        accepted_presses++;
+        flash_delay_ticks = delay_for_press(accepted_presses);
+        experiment_state = WAITING_TO_FLASH;
+      }
+      break;
+
+    case WAITING_TO_FLASH:
+      now = sl_sleeptimer_get_tick_count();
+      if (interval_elapsed(now, accepted_press_tick, flash_delay_ticks)) {
+        sl_led_turn_on(&LED_INSTANCE_0);
+        pulse_started_tick = sl_sleeptimer_get_tick_count();
+        experiment_state = FLASH_ON;
+      }
+      break;
+
+    case FLASH_ON:
+      now = sl_sleeptimer_get_tick_count();
+      if (interval_elapsed(now, pulse_started_tick, pulse_width_ticks)) {
+        sl_led_turn_off(&LED_INSTANCE_0);
+        release_timer_running = false;
+        if (accepted_presses == TOTAL_PRESSES) {
+          experiment_state = EXPERIMENT_COMPLETE;
+        } else {
+          experiment_state = WAITING_FOR_RELEASE;
+        }
+      }
+      break;
+
+    case EXPERIMENT_COMPLETE:
+      break;
+
+    default:
+      sl_led_turn_off(&LED_INSTANCE_0);
+      experiment_state = EXPERIMENT_COMPLETE;
+      break;
+  }
 }
 
 /***************************************************************************//**
@@ -60,9 +223,17 @@ void simple_button_process_action(void)
  ******************************************************************************/
 void sl_button_on_change(const sl_button_t *handle)
 {
-  if (sl_button_get_state(handle) == SL_SIMPLE_BUTTON_PRESSED) {
-    if (&BUTTON_INSTANCE_0 == handle) {
-      sl_led_toggle(&LED_INSTANCE_0);
-    }
+  uint32_t timestamp;
+
+  if (handle != &BUTTON_INSTANCE_0) {
+    return;
+  }
+
+  timestamp = sl_sleeptimer_get_tick_count();
+  if ((sl_button_get_state(handle) == SL_SIMPLE_BUTTON_PRESSED)
+      && press_armed) {
+    press_armed = false;
+    press_tick = timestamp;
+    press_pending = true;
   }
 }
