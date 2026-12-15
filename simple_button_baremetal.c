@@ -36,13 +36,14 @@
 #define LED_INSTANCE_0      sl_led_led0
 #endif
 
-#define PRESSES_PER_BLOCK        32U
-#define TOTAL_PRESSES             64U
-#define BLOCK_1_DELAY_MS           1U
-#define PROBE_DELAY_MS            10U
-#define BLOCK_2_DELAY_MS         100U
-#define PULSE_WIDTH_MS            20U
-#define RELEASE_STABLE_MS         15U
+#define INITIAL_ADAPTATION_PRESSES 20U
+#define MIN_ADAPTATION_PRESSES      5U
+#define ADAPTATION_VARIATION_MASK   0x07U
+#define PROBES_PER_RUN              3U
+#define ADAPTATION_DELAY_MS       100U
+#define PROBE_DELAY_MS              1U
+#define PULSE_WIDTH_MS             20U
+#define RELEASE_STABLE_MS          15U
 
 typedef enum {
   WAITING_FOR_RELEASE,
@@ -57,7 +58,8 @@ static volatile bool press_pending;
 static volatile uint32_t press_tick;
 
 static experiment_state_t experiment_state;
-static uint8_t accepted_presses;
+static uint8_t adaptation_presses_remaining;
+static uint8_t completed_probes;
 static uint32_t accepted_press_tick;
 static uint32_t flash_delay_ticks;
 static uint32_t pulse_started_tick;
@@ -75,17 +77,28 @@ static bool interval_elapsed(uint32_t now, uint32_t start, uint32_t interval)
   return (uint32_t)(now - start) >= interval;
 }
 
-static uint32_t delay_for_press(uint8_t press_number)
+static uint8_t next_adaptation_run(uint32_t timestamp)
 {
-  uint8_t position = (uint8_t)(((press_number - 1U) % PRESSES_PER_BLOCK) + 1U);
-  uint16_t delay_ms;
+  uint32_t mixed_timestamp;
 
-  if ((position == 21U) || (position == 26U) || (position == 32U)) {
-    delay_ms = PROBE_DELAY_MS;
-  } else if (press_number <= PRESSES_PER_BLOCK) {
-    delay_ms = BLOCK_1_DELAY_MS;
+  mixed_timestamp = timestamp ^ (timestamp >> 8U) ^ (timestamp >> 16U);
+  return (uint8_t)(MIN_ADAPTATION_PRESSES
+                   + (mixed_timestamp & ADAPTATION_VARIATION_MASK));
+}
+
+static uint32_t delay_for_press(uint32_t timestamp)
+{
+  uint16_t delay_ms = ADAPTATION_DELAY_MS;
+
+  if (adaptation_presses_remaining > 0U) {
+    adaptation_presses_remaining--;
   } else {
-    delay_ms = BLOCK_2_DELAY_MS;
+    completed_probes++;
+    delay_ms = PROBE_DELAY_MS;
+    if (completed_probes < PROBES_PER_RUN) {
+      // Human press timing keeps the next probe spacing unpredictable.
+      adaptation_presses_remaining = next_adaptation_run(timestamp);
+    }
   }
 
   return sl_sleeptimer_ms_to_tick(delay_ms);
@@ -158,7 +171,8 @@ void simple_button_init(void)
 {
   press_armed = false;
   press_pending = false;
-  accepted_presses = 0U;
+  adaptation_presses_remaining = INITIAL_ADAPTATION_PRESSES;
+  completed_probes = 0U;
   pulse_width_ticks = sl_sleeptimer_ms_to_tick(PULSE_WIDTH_MS);
   release_stable_ticks = sl_sleeptimer_ms_to_tick(RELEASE_STABLE_MS);
   release_timer_running = false;
@@ -180,8 +194,7 @@ void simple_button_process_action(void)
 
     case WAITING_FOR_PRESS:
       if (take_pending_press(&accepted_press_tick)) {
-        accepted_presses++;
-        flash_delay_ticks = delay_for_press(accepted_presses);
+        flash_delay_ticks = delay_for_press(accepted_press_tick);
         experiment_state = WAITING_TO_FLASH;
       }
       break;
@@ -200,7 +213,7 @@ void simple_button_process_action(void)
       if (interval_elapsed(now, pulse_started_tick, pulse_width_ticks)) {
         sl_led_turn_off(&LED_INSTANCE_0);
         release_timer_running = false;
-        if (accepted_presses == TOTAL_PRESSES) {
+        if (completed_probes == PROBES_PER_RUN) {
           experiment_state = EXPERIMENT_COMPLETE;
         } else {
           experiment_state = WAITING_FOR_RELEASE;
